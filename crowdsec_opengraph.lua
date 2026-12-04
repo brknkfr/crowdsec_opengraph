@@ -88,6 +88,47 @@ end
 -- Any other extension is a static file (image, CSS, feed, ...)
 local PAGE_EXTENSIONS = { html = true, htm = true, php = true }
 
+-- Query parameters that only say where a click came from and never select
+-- content. A link whose query holds nothing else is previewed, cached and
+-- fetched as the same link without a query. The visitor's own request keeps
+-- them. A name belongs here only if no site would use it for content, so
+-- generic ones (ref, source, cid, s, si, share) stay out. Names compared
+-- lowercased.
+local TRACKING_PARAMETER_PREFIXES = {
+  "utm_",                                     -- Most tools
+  "mtm_", "matomo_", "piwik_",                -- Matomo campaigns
+  "gad_",                                     -- Google Ads: gad_source, ...
+}
+local TRACKING_PARAMETERS = {}
+for _, name in ipairs({
+  -- ad and search click IDs
+  "fbclid", "gclid", "gclsrc", "dclid", "gbraid", "wbraid", "srsltid",
+  "msclkid", "twclid", "ttclid", "li_fat_id", "yclid", "ysclid", "_openstat",
+  "rb_clickid", "s_cid", "wickedid",
+  -- cross-domain linkers of Google Analytics and Matomo
+  "_gl", "_ga", "pk_vid",
+  -- Matomo's old campaign names ("pk_" alone is too generic for a prefix)
+  "pk_campaign", "pk_kwd", "pk_keyword", "pk_source", "pk_medium",
+  "pk_content", "pk_cid",
+  -- newsletters, marketing mail: Mailchimp, HubSpot, Marketo, Drip, Vero,
+  -- Omeda, MailerLite, Kit, Klaviyo
+  "mc_cid", "mc_eid", "_hsenc", "_hsmi", "__hssc", "__hstc", "__hsfp",
+  "hsctatracking", "mkt_tok", "__s", "vero_id", "vero_conv",
+  "oly_anon_id", "oly_enc_id", "ml_subscriber", "ml_subscriber_hash",
+  "ck_subscriber_id", "_kx",
+  -- Instagram share IDs
+  "igshid", "igsh",
+}) do TRACKING_PARAMETERS[name] = true end
+
+local function is_tracking_parameter(name)
+  name = name:lower()
+  if TRACKING_PARAMETERS[name] then return true end
+  for _, prefix in ipairs(TRACKING_PARAMETER_PREFIXES) do
+    if name:sub(1, #prefix) == prefix then return true end
+  end
+  return false
+end
+
 -- Every step of a fetch only gets the time left (see limit_to_deadline), so
 -- a fetch ends close to fetch_timeout_ms. Three times that leaves room for
 -- the last step. A lock left behind by a crashed worker expires on its own.
@@ -395,22 +436,38 @@ end
 
 ------------------------------------------------------------------ phases ---
 
--- Could this request get the challenge page AND want a preview?
-local function is_candidate(var, user_agent)
+-- The request URI without its query, if the query holds only tracking
+-- parameters (or nothing). nil if there is any other parameter: it may
+-- change the page, and crawlers vary queries to dodge the cache. Varying
+-- tracking values doesn't help them, all land on the same cache entry.
+local function strip_tracking_parameters(request_uri)
+  local path, query = request_uri:match("^([^?]*)%?(.*)$")
+  if not path then return request_uri end                            -- no query
+  for parameter in query:gmatch("[^&]+") do
+    if not is_tracking_parameter(parameter:match("^[^=]*")) then return nil end
+  end
+  return path
+end
+
+-- Could this request get the challenge page AND want a preview? Then the
+-- URI to fetch and cache it under (tracking parameters dropped), else nil.
+local function candidate_uri(var, user_agent)
   local method = var.request_method
-  if method ~= "GET" and method ~= "HEAD" then return false end
-  if user_agent == config.fetch_user_agent then return false end     -- our own fetch
+  if method ~= "GET" and method ~= "HEAD" then return nil end
+  if user_agent == config.fetch_user_agent then return nil end       -- our own fetch
   local cookie = var["cookie_" .. config.challenge_cookie]
-  if cookie and cookie ~= "" then return false end                   -- challenge solved
+  if cookie and cookie ~= "" then return nil end                     -- challenge solved
   local accept = (var.http_accept or ""):lower()                     -- API, ActivityPub, feeds
   if accept ~= "" and not (accept:find("text/html", 1, true) or accept:find("*/*", 1, true)) then
-    return false
+    return nil
   end
-  if var.is_args == "?" then return false end      -- crawlers vary queries to dodge the cache
   local extension = var.uri:match("%.(%w+)$")
-  if extension and not PAGE_EXTENSIONS[extension:lower()] then return false end
-  local uri = var.request_uri
-  return uri:sub(1, 1) == "/" and #uri <= config.max_uri_length     -- not "*", not too long
+  if extension and not PAGE_EXTENSIONS[extension:lower()] then return nil end
+  local uri = strip_tracking_parameters(var.request_uri)
+  if uri and uri:sub(1, 1) == "/" and #uri <= config.max_uri_length then  -- not "*", not too long
+    return uri
+  end
+  return nil
 end
 
 -- rewrite phase, before the bouncer: it isn't known yet whether this request
@@ -419,9 +476,10 @@ end
 function _M.rewrite()
   local var = ngx.var
   local user_agent = var.http_user_agent or ""
-  if not is_candidate(var, user_agent) then return end
+  local uri = candidate_uri(var, user_agent)
+  if not uri then return end
 
-  local host, uri = var.host, var.request_uri
+  local host = var.host
   -- Listener + host: the scope of cache entries and of the "challenging"
   -- flag. The fetch always goes to this listener, so a Host header sent to
   -- another listener, where another server block may answer, can't poison
